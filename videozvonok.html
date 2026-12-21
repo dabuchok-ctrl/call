@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Видеозвонок</title>
+<style>
+:root{--bg:#0e1116;--panel:#171b22;--ink:#eef1f5;--mute:#9aa4b2;--acc:#2f80ff;--red:#e5484d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;min-height:100vh}
+main{max-width:720px;margin:0 auto;padding:16px}
+h1{font-size:28px;margin:8px 0 4px}
+p{color:var(--mute);margin:6px 0}
+.stage{position:relative;background:#000;border-radius:14px;overflow:hidden;aspect-ratio:3/4;max-height:70vh;width:100%;margin:12px 0}
+@media(min-width:700px){.stage{aspect-ratio:16/9}}
+#remote{width:100%;height:100%;object-fit:cover;background:#000}
+#local{position:absolute;right:10px;bottom:10px;width:28%;max-width:180px;border-radius:10px;border:2px solid #fff3;background:#222;transform:scaleX(-1)}
+#status{position:absolute;left:10px;top:10px;background:#000a;padding:4px 10px;border-radius:20px;font-size:14px}
+button{font:inherit;border:0;border-radius:12px;padding:12px 16px;min-height:48px;background:var(--acc);color:#fff;cursor:pointer}
+button.sec{background:#2a313c}
+button.red{background:var(--red)}
+button:disabled{opacity:.5;cursor:default}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.row button{flex:1 1 140px}
+textarea{width:100%;min-height:90px;font:13px/1.4 ui-monospace,Menlo,monospace;background:var(--panel);color:var(--ink);border:1px solid #2a313c;border-radius:10px;padding:10px;word-break:break-all}
+.card{background:var(--panel);border-radius:14px;padding:14px;margin:12px 0}
+.step{font-weight:600;margin:10px 0 6px}
+.hide{display:none}
+.err{color:#ff8a8a}
+</style>
+</head>
+<body>
+<main>
+<h1>Видеозвонок</h1>
+<p>Прямой звонок между двумя браузерами, без сервера. Видео идет напрямую и шифруется.</p>
+
+<div class="stage">
+  <video id="remote" autoplay playsinline></video>
+  <video id="local" autoplay playsinline muted></video>
+  <div id="status">Не подключено</div>
+</div>
+
+<div class="row hide" id="controls">
+  <button class="sec" id="bMic">Выключить микрофон</button>
+  <button class="sec" id="bCam">Выключить камеру</button>
+  <button class="red" id="bEnd">Завершить</button>
+</div>
+
+<div class="card" id="start">
+  <div class="row">
+    <button id="bCall">Позвонить</button>
+    <button class="sec" id="bAnswerMode">Мне прислали код</button>
+  </div>
+</div>
+
+<div class="card hide" id="caller">
+  <div class="step">1. Отправь ссылку собеседнику</div>
+  <p id="callerWait">Готовлю код подключения…</p>
+  <div class="row">
+    <button id="bShareLink" disabled>Поделиться</button>
+    <button class="sec" id="bCopyLink" disabled>Скопировать</button>
+  </div>
+  <textarea id="offerOut" readonly></textarea>
+  <div class="step">2. Вставь ответный код от собеседника</div>
+  <textarea id="answerIn" placeholder="Сюда ответный код"></textarea>
+  <div class="row"><button id="bConnect">Подключить</button></div>
+</div>
+
+<div class="card hide" id="callee">
+  <div class="step">1. Код от звонящего</div>
+  <textarea id="offerIn" placeholder="Вставь код или открой присланную ссылку"></textarea>
+  <div class="row"><button id="bMakeAnswer">Ответить</button></div>
+  <div id="answerBox" class="hide">
+    <div class="step">2. Отправь этот ответный код звонящему</div>
+    <textarea id="answerOut" readonly></textarea>
+    <div class="row">
+      <button id="bShareAnswer">Поделиться кодом</button>
+      <button class="sec" id="bCopyAnswer">Скопировать код</button>
+    </div>
+    <p>Когда звонящий вставит код, звонок соединится сам.</p>
+  </div>
+</div>
+
+<p id="msg"></p>
+</main>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const ICE={iceServers:[
+  {urls:['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302']},
+  {urls:'stun:stun.cloudflare.com:3478'}
+]};
+let pc=null,stream=null,link='';
+const isWeb=location.protocol.startsWith('http');
+
+const show=(id,on=true)=>$(id).classList.toggle('hide',!on);
+const msg=(t,err)=>{$('msg').textContent=t||'';$('msg').className=err?'err':''};
+const status=t=>{$('status').textContent=t};
+
+// --- упаковка SDP в короткий код ---
+const b64=u8=>{let s='';for(let i=0;i<u8.length;i+=0x8000)s+=String.fromCharCode(...u8.subarray(i,i+0x8000));return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')};
+const unb64=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';const b=atob(s),u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u};
+
+async function pack(sdp){
+  const data=new TextEncoder().encode(sdp);
+  if(window.CompressionStream){
+    const cs=new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    return 'z'+b64(new Uint8Array(await new Response(cs).arrayBuffer()));
+  }
+  return 'p'+b64(data);
+}
+async function unpack(code){
+  try{
+    code=(code||'').trim();
+    const i=code.indexOf('#');if(i>=0)code=code.slice(i+1);
+    code=code.replace(/\s+/g,'');
+    const kind=code[0],u=unb64(code.slice(1));
+    let sdp;
+    if(kind==='z'){
+      const ds=new Blob([u]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      sdp=new TextDecoder().decode(await new Response(ds).arrayBuffer());
+    }else if(kind==='p'){
+      sdp=new TextDecoder().decode(u);
+    }
+    if(!sdp||!sdp.startsWith('v=0'))throw 0;
+    return sdp;
+  }catch(e){
+    throw new Error('Код поврежден или неполный. Скопируйте его целиком и вставьте еще раз.');
+  }
+}
+
+// --- медиа и соединение ---
+async function getMedia(){
+  if(stream)return stream;
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)
+    throw new Error('Камера недоступна. Откройте страницу по https-ссылке в Chrome или Safari.');
+  stream=await navigator.mediaDevices.getUserMedia({
+    video:{facingMode:'user',width:{ideal:1280},height:{ideal:720}},
+    audio:{echoCancellation:true,noiseSuppression:true}
+  });
+  $('local').srcObject=stream;
+  return stream;
+}
+
+function makePC(){
+  pc=new RTCPeerConnection(ICE);
+  stream.getTracks().forEach(t=>pc.addTrack(t,stream));
+  pc.ontrack=e=>{if($('remote').srcObject!==e.streams[0])$('remote').srcObject=e.streams[0]};
+  pc.onconnectionstatechange=()=>{
+    const s=pc.connectionState;
+    const names={new:'Не подключено',connecting:'Соединяю…',connected:'На связи',disconnected:'Связь прервалась…',failed:'Не удалось соединиться',closed:'Звонок завершен'};
+    status(names[s]||s);
+    if(s==='connected'){show('caller',false);show('callee',false);show('start',false);msg('')}
+    if(s==='failed')msg('Прямое соединение не установилось. Обычно так бывает на мобильном интернете или за строгим роутером. Попробуйте, чтобы оба были на Wi-Fi.',true);
+  };
+  return pc;
+}
+
+function iceDone(p){
+  return new Promise(r=>{
+    if(p.iceGatheringState==='complete')return r();
+    const t=setTimeout(r,4000);
+    p.addEventListener('icegatheringstatechange',()=>{if(p.iceGatheringState==='complete'){clearTimeout(t);r()}});
+  });
+}
+
+function fail(e){
+  console.error(e);
+  let t=e&&e.message?e.message:String(e);
+  if(e&&e.name==='NotAllowedError')t='Нет доступа к камере или микрофону. Разрешите доступ в настройках браузера и обновите страницу.';
+  if(e&&e.name==='NotFoundError')t='Камера или микрофон не найдены.';
+  if(e&&e.name==='NotReadableError')t='Камера занята другим приложением.';
+  msg(t,true);
+}
+
+// --- звонящий ---
+$('bCall').onclick=async()=>{
+  try{
+    msg('');
+    await getMedia();
+    show('start',false);show('caller');show('controls');
+    makePC();
+    await pc.setLocalDescription(await pc.createOffer());
+    await iceDone(pc);
+    const code=await pack(pc.localDescription.sdp);
+    $('offerOut').value=code;
+    if(isWeb){
+      link=location.href.split('#')[0]+'#'+code;
+      $('callerWait').textContent='Готово. Отправь ссылку собеседнику: он откроет ее и нажмет «Ответить». Если ссылка не откроется, отправь код из поля ниже.';
+      $('bShareLink').disabled=false;
+      $('bCopyLink').textContent='Скопировать ссылку';
+    }else{
+      $('callerWait').textContent='Готово. Отправь собеседнику код из поля ниже, он вставит его у себя.';
+      $('bCopyLink').textContent='Скопировать код';
+    }
+    $('bCopyLink').disabled=false;
+    status('Ждем ответный код');
+  }catch(e){fail(e)}
+};
+
+$('bConnect').onclick=async()=>{
+  try{
+    msg('');
+    if(!pc)throw new Error('Сначала нажмите «Позвонить».');
+    const sdp=await unpack($('answerIn').value);
+    await pc.setRemoteDescription({type:'answer',sdp});
+    status('Соединяю…');
+  }catch(e){fail(e)}
+};
+
+// --- отвечающий ---
+$('bAnswerMode').onclick=()=>{show('start',false);show('callee')};
+
+$('bMakeAnswer').onclick=async()=>{
+  try{
+    msg('');
+    const sdp=await unpack($('offerIn').value);
+    await getMedia();
+    show('controls');
+    makePC();
+    await pc.setRemoteDescription({type:'offer',sdp});
+    await pc.setLocalDescription(await pc.createAnswer());
+    await iceDone(pc);
+    $('answerOut').value=await pack(pc.localDescription.sdp);
+    show('answerBox');
+    $('bMakeAnswer').disabled=true;
+    status('Ждем, пока звонящий вставит код');
+  }catch(e){fail(e)}
+};
+
+// --- копирование и отправка ---
+async function copy(text,btn){
+  try{await navigator.clipboard.writeText(text)}catch(_){
+    const ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);ta.select();
+    try{document.execCommand('copy')}catch(_){}
+    ta.remove();
+  }
+  const o=btn.textContent;btn.textContent='Скопировано';setTimeout(()=>{btn.textContent=o},1500);
+}
+async function share(text,btn){
+  if(navigator.share){
+    try{await navigator.share({text});return}catch(e){if(e.name==='AbortError')return}
+  }
+  copy(text,btn);
+}
+$('bShareLink').onclick=e=>share(link,e.currentTarget);
+$('bCopyLink').onclick=e=>copy(link||$('offerOut').value,e.currentTarget);
+$('bShareAnswer').onclick=e=>share($('answerOut').value,e.currentTarget);
+$('bCopyAnswer').onclick=e=>copy($('answerOut').value,e.currentTarget);
+
+// --- управление звонком ---
+$('bMic').onclick=e=>{
+  const t=stream&&stream.getAudioTracks()[0];if(!t)return;
+  t.enabled=!t.enabled;e.currentTarget.textContent=t.enabled?'Выключить микрофон':'Включить микрофон';
+};
+$('bCam').onclick=e=>{
+  const t=stream&&stream.getVideoTracks()[0];if(!t)return;
+  t.enabled=!t.enabled;e.currentTarget.textContent=t.enabled?'Выключить камеру':'Включить камеру';
+};
+$('bEnd').onclick=()=>{
+  if(pc)pc.close();
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  pc=null;stream=null;link='';
+  $('local').srcObject=null;$('remote').srcObject=null;
+  ['offerOut','answerIn','offerIn','answerOut'].forEach(i=>{$(i).value=''});
+  $('bMakeAnswer').disabled=false;$('bShareLink').disabled=true;$('bCopyLink').disabled=true;
+  show('controls',false);show('caller',false);show('callee',false);show('answerBox',false);show('start');
+  status('Звонок завершен');msg('');
+  if(location.hash)history.replaceState(null,'',location.pathname+location.search);
+};
+
+// --- старт ---
+if(!window.RTCPeerConnection){
+  msg('Этот браузер не поддерживает видеозвонки. Откройте страницу в Chrome или Safari.',true);
+}else if(location.hash.length>20){
+  $('offerIn').value=location.hash.slice(1);
+  show('start',false);show('callee');
+  msg('Вам звонят. Нажмите «Ответить».');
+}
+}
+</script>
+</body>
+</html>
